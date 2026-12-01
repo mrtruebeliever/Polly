@@ -1,6 +1,9 @@
 var Clay = require('pebble-clay');
 var clayConfig = require('./config.json');
-var clay = new Clay(clayConfig);
+// autoHandleEvents off: Clay's own handlers would open the page a second time
+// and send every setting to the watch -- the API keys included -- next to the
+// filtered message the webviewclosed handler below sends.
+var clay = new Clay(clayConfig, null, { autoHandleEvents: false });
 var keys = require('message_keys');
 
 var SAMPLE_RATE_HZ = 8000;
