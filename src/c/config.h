@@ -9,6 +9,14 @@
 // Well within persist's 256-byte string limit.
 #define CONFIG_PRESET_BUF_SIZE 201
 
+// Values of the BIRD setting (src/pkjs/config.*.json).
+typedef enum {
+  CONFIG_BIRD_CLASSIC,
+  CONFIG_BIRD_ANIME_RED,
+  CONFIG_BIRD_ANIME_BLUE,
+  CONFIG_BIRD_COUNT,
+} ConfigBird;
+
 // Loads persisted settings (or defaults) into memory. Call once at startup.
 void config_load(void);
 
@@ -24,7 +32,9 @@ int32_t config_tuple_int(const Tuple *t);
 
 bool config_idle_anim_enabled(void);
 int config_idle_anim_freq(void);        // 0-100, scales idle animation interval
+ConfigBird config_bird(void);           // which parrot plays Polly
 int config_speech_volume(void);         // 0-100, passed to speaker_stream_open
+bool config_skip_confirm(void);         // use dictated text without asking first
 
 // Quick phrases: count of non-empty presets, and the index-th non-empty phrase
 // (compacted -- index 0..count-1, skips blank slots). Returns "" if out of range.

@@ -1,0 +1,139 @@
+[
+  { "type": "heading", "defaultValue": "Polly" },
+  {
+    "type": "section",
+    "items": [
+      { "type": "heading", "defaultValue": "Speech (Google Cloud Text-to-Speech)" },
+      {
+        "type": "text",
+        "defaultValue": "Polly needs your own Google Cloud TTS API key to talk out loud. The key is stored on your phone only and never sent to the watch."
+      },
+      {
+        "type": "input",
+        "messageKey": "TTS_API_KEY",
+        "label": "API key",
+        "defaultValue": "",
+        "attributes": { "type": "password", "placeholder": "AIza..." }
+      },
+      {
+        "type": "select",
+        "messageKey": "VOICE_LANG",
+        "label": "Voice language",
+        "defaultValue": "en-US",
+        "options": [
+          { "label": "Nederlands", "value": "nl-NL" },
+          { "label": "English (US)", "value": "en-US" },
+          { "label": "English (UK)", "value": "en-GB" },
+          { "label": "Deutsch", "value": "de-DE" },
+          { "label": "Français", "value": "fr-FR" },
+          { "label": "Español", "value": "es-ES" }
+        ]
+      },
+      {
+        "type": "input",
+        "messageKey": "VOICE_NAME",
+        "label": "Specific voice (optional)",
+        "description": "A voice name also sets the language; the choice above is then ignored. Google lists the names under 'Supported voices and languages' (e.g. en-US-Wavenet-D).",
+        "defaultValue": "",
+        "attributes": { "placeholder": "e.g. en-US-Wavenet-D" }
+      }
+    ]
+  },
+  {
+    "type": "section",
+    "items": [
+      { "type": "heading", "defaultValue": "Dictation" },
+      {
+        "type": "toggle",
+        "messageKey": "SKIP_CONFIRM",
+        "label": "Skip the text check",
+        "description": "Polly starts right away with what she heard, without a press of the button. That is faster, but a misheard sentence is spoken too. You always check a message to Claude first.",
+        "defaultValue": false
+      }
+    ]
+  },
+  {
+    "type": "section",
+    "items": [
+      { "type": "heading", "defaultValue": "Parrot" },
+      {
+        "type": "select",
+        "messageKey": "BIRD",
+        "label": "Look",
+        "defaultValue": "0",
+        "options": [
+          { "label": "Classic", "value": "0" },
+          { "label": "Anime red", "value": "1" },
+          { "label": "Anime blue", "value": "2" }
+        ]
+      },
+      {
+        "type": "toggle",
+        "messageKey": "IDLE_ANIM_ENABLED",
+        "label": "Small animations (blinking, tilting, flapping)",
+        "defaultValue": true
+      },
+      {
+        "type": "slider",
+        "messageKey": "IDLE_ANIM_FREQ",
+        "label": "How often",
+        "description": "The higher, the more often Polly moves.",
+        "min": 0,
+        "max": 100,
+        "step": 10,
+        "defaultValue": 50
+      },
+      {
+        "type": "slider",
+        "messageKey": "SPEECH_VOLUME",
+        "label": "Speech volume",
+        "min": 0,
+        "max": 100,
+        "step": 10,
+        "defaultValue": 70
+      }
+    ]
+  },
+  {
+    "type": "section",
+    "items": [
+      { "type": "heading", "defaultValue": "Ask the AI" },
+      {
+        "type": "text",
+        "defaultValue": "Press the top button on the watch, ask a question, and Polly gives a short answer. Enter your free Google Gemini API key below (create one in Google AI Studio: aistudio.google.com/apikey). The key stays on your phone."
+      },
+      {
+        "type": "input",
+        "messageKey": "GEMINI_API_KEY",
+        "label": "Gemini API key",
+        "defaultValue": "",
+        "attributes": { "type": "password", "placeholder": "AIza..." }
+      }
+    ]
+  },
+  {
+    "type": "section",
+    "items": [
+      { "type": "heading", "defaultValue": "Send to Claude" },
+      {
+        "type": "text",
+        "defaultValue": "Hold the top button on the watch and dictate a message: Polly sends it to one of your Claude chats and tells you when it is sent. You read the reply in Claude itself. This needs the Claude plugin, from the store in the Pebble app. Sign in in the settings of that plugin; there you also pick which chat gets the message."
+      }
+    ]
+  },
+  {
+    "type": "section",
+    "items": [
+      { "type": "heading", "defaultValue": "Quick phrases" },
+      {
+        "type": "text",
+        "defaultValue": "Fixed phrases Polly can speak. Press the bottom button on the watch to pick one. Leave a field empty to skip it."
+      },
+      { "type": "input", "messageKey": "PRESET_1", "label": "Phrase 1", "defaultValue": "", "attributes": { "placeholder": "e.g. On my way!" } },
+      { "type": "input", "messageKey": "PRESET_2", "label": "Phrase 2", "defaultValue": "", "attributes": { "placeholder": "e.g. Yes, please" } },
+      { "type": "input", "messageKey": "PRESET_3", "label": "Phrase 3", "defaultValue": "", "attributes": { "placeholder": "e.g. Give me five minutes" } },
+      { "type": "input", "messageKey": "PRESET_4", "label": "Phrase 4", "defaultValue": "", "attributes": { "placeholder": "e.g. Talk to me, Polly" } }
+    ]
+  },
+  { "type": "submit", "defaultValue": "Save" }
+]

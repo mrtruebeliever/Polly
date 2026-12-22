@@ -1,31 +1,28 @@
 #include "parrot_anim.h"
 #include "config.h"
+#include "audio_playback.h"
 
-#define IDLE_MIN_INTERVAL_MS 3000
-#define IDLE_MAX_INTERVAL_MS 9000
-#define BLINK_HOLD_MS 250
-#define TILT_HOLD_MS 1000
-#define TALK_FRAME_MS 150
-#define HAPPY_FRAME_MS 130
-#define HAPPY_FRAME_COUNT 6  // ~780ms wiggle: alternates TILT/BLINK three times
+#define IDLE_MIN_INTERVAL_MS 2500
+#define IDLE_MAX_INTERVAL_MS 8000
+#define BLINK_HOLD_MS 160
+#define TALK_FRAME_MS 110
+#define HAPPY_FRAME_MS 170
+#define HAPPY_FRAME_COUNT 6  // about a second of flapping
 
-// One keyframe of an idle "fidget": nudge the parrot to (dx, dy) px from rest,
-// optionally swap to `pose` (KEEP_POSE = leave unchanged), hold `ms`, advance.
-#define KEEP_POSE (-1)
-typedef struct { int8_t dx, dy, pose; uint16_t ms; } Fidget;
+// One keyframe of an idle "fidget": show `pose` for `ms`, then advance. Only the
+// moving part differs between poses (see gen_art.py), so the perch stays put.
+// Every sequence ends on IDLE.
+typedef struct { uint8_t pose; uint16_t ms; } Fidget;
 
-// Blink/tilt: pure pose swaps (no movement). Step/hop: pure layer movement over
-// the resting pose. Bob: a "look around" -- tilt the head while bobbing. Flap:
-// alternate IDLE<->FLAP (the FLAP group must be loaded first; see idle_timer_cb).
-// Every sequence ends back at rest (0,0, IDLE) so the player cleans up uniformly.
-static const Fidget FR_BLINK[] = {{0, 0, PARROT_POSE_BLINK, BLINK_HOLD_MS}, {0, 0, PARROT_POSE_IDLE, 1}};
-static const Fidget FR_TILT[]  = {{0, 0, PARROT_POSE_TILT, TILT_HOLD_MS}, {0, 0, PARROT_POSE_IDLE, 1}};
-static const Fidget FR_STEP_R[] = {{6, 0, KEEP_POSE, 150}, {0, 0, KEEP_POSE, 110}, {6, 0, KEEP_POSE, 150}, {0, 0, KEEP_POSE, 1}};
-static const Fidget FR_STEP_L[] = {{-6, 0, KEEP_POSE, 150}, {0, 0, KEEP_POSE, 110}, {-6, 0, KEEP_POSE, 150}, {0, 0, KEEP_POSE, 1}};
-static const Fidget FR_HOP[]   = {{0, -8, KEEP_POSE, 110}, {0, 0, KEEP_POSE, 70}, {0, -5, KEEP_POSE, 90}, {0, 0, KEEP_POSE, 1}};
-static const Fidget FR_BOB[]   = {{0, 3, PARROT_POSE_TILT, 160}, {0, 0, PARROT_POSE_TILT, 140}, {0, 3, PARROT_POSE_TILT, 160}, {0, 0, PARROT_POSE_IDLE, 1}};
-static const Fidget FR_FLAP[]  = {{0, 0, PARROT_POSE_FLAP, 140}, {0, -3, PARROT_POSE_IDLE, 120}, {0, 0, PARROT_POSE_FLAP, 140},
-                                  {0, -3, PARROT_POSE_IDLE, 120}, {0, 0, PARROT_POSE_FLAP, 140}, {0, 0, PARROT_POSE_IDLE, 1}};
+static const Fidget FR_BLINK[]  = {{PARROT_POSE_BLINK, BLINK_HOLD_MS}, {PARROT_POSE_IDLE, 1}};
+static const Fidget FR_BLINK2[] = {{PARROT_POSE_BLINK, BLINK_HOLD_MS}, {PARROT_POSE_IDLE, 130},
+                                   {PARROT_POSE_BLINK, BLINK_HOLD_MS}, {PARROT_POSE_IDLE, 1}};
+static const Fidget FR_TILT[]   = {{PARROT_POSE_TILT, 1400}, {PARROT_POSE_IDLE, 1}};
+static const Fidget FR_NOD[]    = {{PARROT_POSE_TILT, 220}, {PARROT_POSE_IDLE, 180},
+                                   {PARROT_POSE_TILT, 220}, {PARROT_POSE_IDLE, 1}};
+// Needs the FLAP pose group loaded first, see idle_timer_cb.
+static const Fidget FR_FLAP[]   = {{PARROT_POSE_HAPPY, 120}, {PARROT_POSE_FLAP, 150}, {PARROT_POSE_HAPPY, 120},
+                                   {PARROT_POSE_FLAP, 150}, {PARROT_POSE_HAPPY, 450}, {PARROT_POSE_IDLE, 1}};
 
 static AppTimer *s_idle_timer;     // wait between fidgets
 static AppTimer *s_fidget_timer;   // steps through one fidget's keyframes
@@ -34,7 +31,7 @@ static AppTimer *s_happy_timer;
 static const Fidget *s_fidget;
 static int s_fidget_len, s_fidget_i;
 static bool s_in_flap;
-static bool s_talk_alt = false;
+static int s_mouth;            // index into the talking shapes
 static bool s_happy_alt = false;
 static int s_happy_frames_left = 0;
 static AppUiState s_state = UI_STATE_IDLE;
@@ -54,7 +51,6 @@ static void schedule_next_fidget(void);
 static void fidget_step(void *data) {
   s_fidget_timer = NULL;
   if (s_fidget_i >= s_fidget_len) {              // sequence finished
-    parrot_window_set_offset(0, 0);
     if (s_in_flap) {                             // restore the idle pose group
       parrot_window_load_idle_group();
       s_in_flap = false;
@@ -63,10 +59,7 @@ static void fidget_step(void *data) {
     return;
   }
   const Fidget *f = &s_fidget[s_fidget_i++];
-  parrot_window_set_offset(f->dx, f->dy);
-  if (f->pose != KEEP_POSE) {
-    parrot_window_set_pose((ParrotPose)f->pose);
-  }
+  parrot_window_set_pose((ParrotPose)f->pose);
   s_fidget_timer = app_timer_register(f->ms, fidget_step, NULL);
 }
 
@@ -80,18 +73,16 @@ static void play_fidget(const Fidget *frames, int len) {
 static void idle_timer_cb(void *data) {
   s_idle_timer = NULL;
   int r = rand() % 100;
-  if (r < 35) {
+  if (r < 40) {
     play_fidget(FR_BLINK, ARRAY_LENGTH(FR_BLINK));
   } else if (r < 55) {
+    play_fidget(FR_BLINK2, ARRAY_LENGTH(FR_BLINK2));
+  } else if (r < 75) {
     play_fidget(FR_TILT, ARRAY_LENGTH(FR_TILT));
-  } else if (r < 70) {
-    play_fidget((rand() & 1) ? FR_STEP_R : FR_STEP_L, ARRAY_LENGTH(FR_STEP_R));
-  } else if (r < 82) {
-    play_fidget(FR_HOP, ARRAY_LENGTH(FR_HOP));
-  } else if (r < 92) {
-    play_fidget(FR_BOB, ARRAY_LENGTH(FR_BOB));
+  } else if (r < 88) {
+    play_fidget(FR_NOD, ARRAY_LENGTH(FR_NOD));
   } else {
-    parrot_window_load_flap_group();   // swap in the FLAP sprite (2 bitmaps, heap-safe)
+    parrot_window_load_flap_group();
     s_in_flap = true;
     play_fidget(FR_FLAP, ARRAY_LENGTH(FR_FLAP));
   }
@@ -110,7 +101,6 @@ static void stop_idle_timer(void) {
     app_timer_cancel(s_fidget_timer);
     s_fidget_timer = NULL;
   }
-  parrot_window_set_offset(0, 0);
   // The pose group is owned by parrot_window_set_state (which loads the right
   // group before this runs on a state change). Callers that stop while staying
   // idle (trigger_happy) reload the idle group themselves.
@@ -127,8 +117,16 @@ static void start_idle_timer(void) {
 // --- Talking-beak alternation ------------------------------------------------
 
 static void talk_timer_cb(void *data) {
-  s_talk_alt = !s_talk_alt;
-  parrot_window_set_pose(s_talk_alt ? PARROT_POSE_SPEAK_1 : PARROT_POSE_SPEAK_2);
+  // Beak shut until the speaker has actually started. After that never the same
+  // shape twice in a row, in no fixed order, which reads as talking instead of
+  // as a two-frame loop.
+  static const ParrotPose MOUTHS[] = { PARROT_POSE_IDLE, PARROT_POSE_SPEAK_1, PARROT_POSE_SPEAK_2 };
+  if (audio_playback_is_audible()) {
+    s_mouth = (s_mouth + 1 + rand() % 2) % 3;
+  } else {
+    s_mouth = 0;
+  }
+  parrot_window_set_pose(MOUTHS[s_mouth]);
   s_talk_timer = app_timer_register(TALK_FRAME_MS, talk_timer_cb, NULL);
 }
 
@@ -141,11 +139,11 @@ static void stop_talk_timer(void) {
 
 static void start_talk_timer(void) {
   stop_talk_timer();
-  s_talk_alt = false;
+  s_mouth = 0;
   talk_timer_cb(NULL);
 }
 
-// --- Touch reaction: brief wiggle + chirp ------------------------------------
+// --- Touch reaction: wings out + chirp ------------------------------------
 
 // A bird's answer, not a doorbell: two samples synthesised by tools/gen_sfx.py
 // (resources/sfx/) -- a whistled tweet and a rough parrot squawk -- played
@@ -207,15 +205,12 @@ static void stop_happy_timer(void) {
 static void happy_timer_cb(void *data) {
   if (s_happy_frames_left <= 0) {
     s_happy_timer = NULL;
-    parrot_window_set_pose(PARROT_POSE_IDLE);
+    parrot_window_load_idle_group();
     start_idle_timer();
     return;
   }
   s_happy_alt = !s_happy_alt;
-  // Stick to idle-set poses (BLINK/TILT) -- parrot_window only keeps the pose
-  // bitmaps for the *current* UI state loaded, and a touch reaction can only
-  // fire while UI_STATE_IDLE, so SPEAK_1/2 wouldn't be resident here.
-  parrot_window_set_pose(s_happy_alt ? PARROT_POSE_BLINK : PARROT_POSE_TILT);
+  parrot_window_set_pose(s_happy_alt ? PARROT_POSE_FLAP : PARROT_POSE_HAPPY);
   s_happy_frames_left--;
   s_happy_timer = app_timer_register(HAPPY_FRAME_MS, happy_timer_cb, NULL);
 }
@@ -225,7 +220,7 @@ void parrot_anim_trigger_happy(void) {
     return;  // only react while idle; ignore re-taps mid-reaction
   }
   stop_idle_timer();
-  parrot_window_load_idle_group();  // a flap may have been mid-play; happy needs BLINK/TILT
+  parrot_window_load_flap_group();
   play_chirp();
   s_happy_alt = false;
   s_happy_frames_left = HAPPY_FRAME_COUNT;
@@ -248,18 +243,19 @@ void parrot_anim_set_state(AppUiState state) {
   }
 
   stop_talk_timer();
-  parrot_window_set_pose(PARROT_POSE_IDLE);
+  parrot_window_set_pose(state == UI_STATE_THINKING ? PARROT_POSE_THINK :
+                         state == UI_STATE_ERROR ? PARROT_POSE_SAD : PARROT_POSE_IDLE);
 
   if (state == UI_STATE_IDLE) {
     start_idle_timer();
   } else {
-    // Listening/thinking/error: hold a neutral pose, no idle fidgeting.
+    // Listening/thinking/error: hold that state's pose, no idle fidgeting.
     stop_idle_timer();
   }
 }
 
 void parrot_anim_init(void) {
-  s_talk_alt = false;
+  s_mouth = 0;
   // Deliberately not a valid AppUiState: forces the first parrot_anim_set_state()
   // call (made right after this, with UI_STATE_IDLE) to actually start the timer
   // instead of being swallowed by the no-op "state unchanged" guard.

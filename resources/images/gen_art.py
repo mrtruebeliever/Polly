@@ -1,313 +1,228 @@
 #!/usr/bin/env python3
-"""Generates Polly's parrot artwork as anti-aliased RGBA PNGs via Pillow.
+"""Turns Polly's source illustrations (art/) into the images the watch shows.
 
-Renders every frame at 4x and downsamples with LANCZOS for smooth edges, and
-layers soft radial highlights + blurred shadows on top of flat silhouettes for
-a glossy, lit-from-one-side look.
+Sources, all generated with an image model and kept at full size:
+  art/*_poses.png        a 3x3 pose sheet per parrot, 640 px cells, transparent background
+  art/jungle.png         the backdrop
 
-The parrot is a *transparent* sprite (no scene baked in): the jungle backdrop is
-a separate full-screen image (see make_bg.py) that the C side draws underneath,
-so the parrot can sit anywhere and the background fills all 200x228 px. To keep
-the bird readable against a busy jungle, each sprite gets a dark contour rim and
-a soft contact shadow on its perch.
+Everything is mapped onto hand-picked sets of at most 16 Pebble colours, without
+dithering. That keeps the flat cartoon look crisp, and it halves the memory: a PNG
+with a palette of 16 colours or fewer becomes a 4-bit GBitmap on the watch instead
+of an 8-bit one. That is what lets the jungle stay on screen while Polly speaks.
 
-    uv venv .art-venv && uv pip install --python .art-venv/bin/python pillow
-    .art-venv/bin/python resources/images/gen_art.py
+The poses share one branch, tail and body (taken from the neutral pose), so
+nothing but the moving part changes when the watch swaps frames.
+
+Run from anywhere (needs Pillow and numpy):  python3 resources/images/gen_art.py
+Prints the numbers parrot_window.c needs (BIRD_* defines, BIRDS table).
 """
 import os
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-FONT_BOLD = '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
+import numpy as np
+from PIL import Image, ImageDraw
 
-SS = 4                       # supersample factor; rendered at NxSS then LANCZOS-downsampled
-W, H = 140, 168              # logical parrot-frame size (drawing coordinate space)
+HERE = os.path.dirname(os.path.abspath(__file__))
+ART = os.path.join(os.path.dirname(os.path.dirname(HERE)), 'art')
 
-# Each saved sprite is held in RAM as a 1-byte-per-pixel GBitmap (W*PARROT_SCALE
-# x H*PARROT_SCALE bytes -- color complexity doesn't matter, only pixel count).
-# `pebble build` reports ~124KB free heap before the window even loads, and the
-# jungle_bg alone costs ~45.6KB (200x228, full screen). parrot_window.c now
-# loads at most 3 pose bitmaps at once (down from all 5), but at 1.18 those
-# alone would be ~96KB -- on top of the backdrop that overflows the heap
-# ("PNG memory allocation failed" -> broken bitmap -> crash the moment that
-# pose is first drawn, i.e. exactly when the speak poses first appear). At 0.85
-# a sprite is ~17KB, so backdrop + 3 sprites is ~96KB, leaving a comfortable
-# ~28KB for layers, AppMessage buffers, Clay settings and the rest.
-PARROT_SCALE = 0.85
-SIZE = (W * SS, H * SS)
+CELL = 640
+CONTENT_W, SCREEN_H = 166, 228          # 200 px minus the 34 px action bar
+BIRD_W, BIRD_H = CONTENT_W, 181         # every parrot's frame
 
-# --- Palette (scarlet macaw) --------------------------------------------------
-RED, RED_DARK, RED_LIGHT     = (208, 47, 39, 255), (163, 30, 30, 255), (236, 108, 96, 255)
-YELLOW, YELLOW_LT            = (247, 200, 56, 255), (252, 226, 134, 255)
-ORANGE, ORANGE_LT            = (236, 140, 38, 255), (246, 180, 104, 255)
-BLUE, BLUE_DARK, BLUE_LT     = (61, 110, 199, 255), (44, 79, 153, 255), (130, 168, 232, 255)
-WHITE, BLACK                 = (255, 255, 255, 255), (35, 30, 30, 255)
-BEAK, BEAK_DARK              = (84, 84, 94, 255), (56, 56, 64, 255)
-BRANCH, BRANCH_DK, BRANCH_LT = (122, 86, 61, 255), (93, 64, 44, 255), (156, 117, 87, 255)
-SHADOW                       = (50, 60, 74)
-RIM                          = (26, 22, 22, 255)   # dark contour that separates the bird from the jungle
+# name -> (column, row, what differs from the neutral pose): 'head' keeps the neutral
+# picture below the parrot's head_y, 'upper' keeps it below its branch_y.
+POSES = {
+    'idle':    (0, 0, None),
+    'blink':   (1, 0, 'head'),
+    'tilt':    (2, 0, 'upper'),
+    'speak_1': (0, 1, 'head'),
+    'speak_2': (1, 1, 'head'),
+    'flap':    (2, 1, 'upper'),
+    'think':   (0, 2, 'upper'),
+    'sad':     (1, 2, 'upper'),
+    'happy':   (2, 2, 'upper'),
+}
+WIDE = ('flap', 'happy')                # these need the full width for the wings
 
-# --- Drawing helpers -----------------------------------------------------------
-# Shapes are described in the logical 140x168 (or 25x25 icon) coordinate space and
-# scaled up to the supersampled canvas by `ebox`/`pts`, so the layout below reads
-# the same as the old rasterizer's coordinates.
 
-def layer(size=SIZE):
-    return Image.new('RGBA', size, (0, 0, 0, 0))
+def same(*colours):
+    return [(c, c) for c in colours]
 
-def ebox(cx, cy, rx, ry):
-    return [(cx - rx) * SS, (cy - ry) * SS, (cx + rx) * SS, (cy + ry) * SS]
 
-def pts(points):
-    return [(x * SS, y * SS) for x, y in points]
+# Per parrot, with positions in cell pixels:
+#   scale     so that the spread wings fit BIRD_W and the height BIRD_H
+#   crop      left, top, right, bottom of the box that becomes the frame; a box that
+#             is less high than the frame goes to its bottom
+#   black     anything darker than this is black (texture inside dark parts)
+#   colours   at most 15 of (colour in the source, Pebble colour that stands for it)
+BIRDS = {
+    'parrot': dict(
+        scale=0.298, crop=(53, 12, 610, 621), head_y=262, branch_y=392, black=72,
+        colours=same(
+            (0x00, 0x00, 0x00), (0xFF, 0x00, 0x00), (0xAA, 0x00, 0x00), (0x55, 0x00, 0x00),
+            (0xFF, 0xAA, 0x00), (0x00, 0x55, 0xFF), (0x00, 0x00, 0x55),
+            (0xFF, 0xFF, 0xFF), (0xFF, 0xFF, 0xAA), (0xAA, 0xAA, 0xAA), (0x55, 0x55, 0x55),
+            (0xAA, 0x55, 0x00), (0xAA, 0xAA, 0x55))),
+    'anime_red': dict(
+        scale=0.285, crop=(38, 5, 620, 640), head_y=290, branch_y=438, black=60,
+        colours=[
+            ((0, 0, 0), (0x00, 0x00, 0x00)), ((250, 32, 32), (0xFF, 0x00, 0x00)),
+            ((208, 8, 26), (0xAA, 0x00, 0x00)), ((85, 0, 0), (0x55, 0x00, 0x00)),
+            ((250, 190, 30), (0xFF, 0xAA, 0x00)), ((8, 90, 215), (0x00, 0x55, 0xFF)),
+            ((0, 40, 110), (0x00, 0x00, 0x55)), ((252, 242, 242), (0xFF, 0xFF, 0xFF)),
+            ((248, 228, 200), (0xFF, 0xFF, 0xAA)), ((250, 145, 170), (0xFF, 0xAA, 0xAA)),
+            ((250, 90, 95), (0xFF, 0x55, 0x55)), ((180, 95, 40), (0xAA, 0x55, 0x00)),
+            ((100, 100, 100), (0x55, 0x55, 0x55)), ((170, 170, 170), (0xAA, 0xAA, 0xAA)),
+            ((150, 215, 240), (0xAA, 0xFF, 0xFF))]),
+    'anime_blue': dict(
+        scale=0.28, crop=(42, 8, 635, 632), head_y=312, branch_y=420, black=42,
+        colours=[
+            ((0, 0, 0), (0x00, 0x00, 0x00)), ((18, 135, 252), (0x00, 0xAA, 0xFF)),
+            ((6, 80, 200), (0x00, 0x55, 0xAA)), ((0, 30, 90), (0x00, 0x00, 0x55)),
+            ((252, 224, 32), (0xFF, 0xFF, 0x00)), ((246, 176, 20), (0xFF, 0xAA, 0x00)),
+            ((252, 246, 238), (0xFF, 0xFF, 0xFF)), ((66, 66, 74), (0x55, 0x55, 0x55)),
+            ((135, 60, 220), (0xAA, 0x55, 0xFF)), ((60, 25, 110), (0x55, 0x00, 0xAA)),
+            ((162, 94, 48), (0xAA, 0x55, 0x00)), ((250, 160, 150), (0xFF, 0xAA, 0xAA)),
+            ((245, 80, 75), (0xFF, 0x55, 0x55)), ((150, 215, 240), (0xAA, 0xFF, 0xFF)),
+            ((100, 20, 20), (0x55, 0x00, 0x00))]),
+}
+# (colour in the source, Pebble colour that stands for it)
+JUNGLE = [
+    ((8, 68, 27), (0x00, 0x55, 0x00)), ((32, 128, 48), (0x00, 0xAA, 0x00)),
+    ((13, 88, 34), (0x00, 0x55, 0x00)),
+    ((184, 230, 132), (0xAA, 0xFF, 0x55)),
+]
 
-def glossy(size, draw_fn, base, highlight, hl_rel=(-0.32, -0.36), hl_radius_rel=0.65,
-           blur=5 * SS, outline=None, outline_width=0):
-    """Fills a silhouette (drawn by draw_fn) and blends a soft round highlight into its
-    upper-left, clipped back to the silhouette -- turns a flat fill into a glossy,
-    lit-from-one-side shape with a smooth gradient instead of a hard colour edge.
-    draw_fn(draw, **kwargs) should forward kwargs straight to a Pillow draw call."""
-    silhouette = layer(size)
-    draw_fn(ImageDraw.Draw(silhouette), fill=base)
-    mask = silhouette.split()[3]
-    bbox = mask.getbbox()
-    if bbox is None:
-        return silhouette
-    x0, y0, x1, y1 = bbox
-    cx = x0 + (x1 - x0) * (0.5 + hl_rel[0])
-    cy = y0 + (y1 - y0) * (0.5 + hl_rel[1])
-    r = max(x1 - x0, y1 - y0) * hl_radius_rel
-    hl = layer(size)
-    ImageDraw.Draw(hl).ellipse([cx - r, cy - r, cx + r, cy + r], fill=highlight)
-    hl = hl.filter(ImageFilter.GaussianBlur(blur))
-    blended = Image.alpha_composite(silhouette, hl)
-    result = Image.composite(blended, layer(size), mask)
-    if outline:
-        draw_fn(ImageDraw.Draw(result), outline=outline, width=outline_width)
-    return result
 
-def blurred_blob(draw_fn, color, alpha, blur):
-    """A soft, semi-transparent silhouette -- used for contact/cast shadows."""
-    blob = layer()
-    draw_fn(ImageDraw.Draw(blob), fill=color + (alpha,))
-    return blob.filter(ImageFilter.GaussianBlur(blur))
+def nearest(rgb, colours):
+    """Index of the closest colour for every pixel (weighted for the eye)."""
+    pal = np.array(colours, dtype=float)
+    d = rgb[:, :, None, :].astype(float) - pal[None, None]
+    return (d * d * np.array([0.30, 0.55, 0.15])).sum(-1).argmin(-1).astype(np.uint8)
 
-def with_rim(sprite, color=RIM, grow=3 * SS, thresh=55):
-    """Wraps an opaque sprite in a soft dark contour by growing its alpha mask and
-    filling the halo behind it -- gives the parrot a clean edge so it reads clearly
-    on top of the busy jungle background instead of blending into the greenery."""
-    grown = sprite.split()[3].filter(ImageFilter.GaussianBlur(grow)).point(
-        lambda v: 255 if v > thresh else 0)
-    rim = layer(sprite.size)
-    rim.paste(color, (0, 0), grown)
-    return Image.alpha_composite(rim, sprite)
 
-# --- Perch -------------------------------------------------------------------
+def save_indexed(name, index, colours, transparent):
+    im = Image.fromarray(index, 'P')
+    flat = [v for c in colours for v in c]
+    im.putpalette(flat)
+    path = os.path.join(HERE, name)
+    extra = {'transparency': len(colours) - 1} if transparent else {}
+    im.save(path, optimize=False, bits=4, **extra)
+    print('wrote %-20s %dx%d, %d colours' % (name, im.width, im.height, len(colours)))
 
-def contact_shadow():
-    """The soft shadow the parrot casts on its perch -- kept on its own layer (below
-    the bird) so the contour rim never traces around this faint blob."""
-    c = layer()
-    c.alpha_composite(blurred_blob(
-        lambda d, **kw: d.ellipse(ebox(72, H - 31, 38, 7), **kw), SHADOW, 70, 5 * SS))
-    return c
 
-def branch(c):
-    c.alpha_composite(glossy(
-        SIZE, lambda d, **kw: d.rounded_rectangle(ebox(W / 2, H - 21, W / 2 + 3, 5.5), radius=6 * SS, **kw),
-        BRANCH, BRANCH_LT, hl_rel=(-0.42, -0.7), hl_radius_rel=0.5))
-    ImageDraw.Draw(c).rounded_rectangle(ebox(W / 2, H - 14, W / 2 + 3, 4), radius=5 * SS, fill=BRANCH_DK)
+def load_cells(bird):
+    sheet = np.array(Image.open(os.path.join(ART, bird + '_poses.png')).convert('RGBA'))
+    return {n: sheet[r * CELL:(r + 1) * CELL, c * CELL:(c + 1) * CELL].astype(float)
+            for n, (c, r, _) in POSES.items()}
 
-# --- Parrot parts ------------------------------------------------------------
 
-def tail(c, lean=0):
-    bx = 70 + lean
-    feathers = [
-        ((bx, 96), (bx - 11, 152), (bx + 5, 152), BLUE, BLUE_LT),
-        ((bx + 7, 96), (bx - 1, 153), (bx + 16, 153), YELLOW, YELLOW_LT),
-        ((bx + 16, 98), (bx + 7, 150), (bx + 25, 150), RED, RED_LIGHT),
-    ]
-    for p0, p1, p2, base, hl in feathers:
-        c.alpha_composite(glossy(
-            SIZE, lambda d, p0=p0, p1=p1, p2=p2, **kw: d.polygon(pts([p0, p1, p2]), **kw),
-            base, hl, hl_rel=(-0.25, -0.55), hl_radius_rel=0.45))
-
-def wing(c, lean=0):
-    wx = 86 + lean
-    c.alpha_composite(glossy(SIZE, lambda d, **kw: d.ellipse(ebox(wx, 92, 26, 38), **kw),
-                             BLUE_DARK, BLUE_LT))
-    c.alpha_composite(glossy(SIZE, lambda d, **kw: d.ellipse(ebox(wx, 92, 17, 28), **kw),
-                             BLUE, BLUE_LT))
-    c.alpha_composite(glossy(SIZE, lambda d, **kw: d.ellipse(ebox(wx - 2, 110, 12, 16), **kw),
-                             YELLOW, YELLOW_LT))
-
-def wing_spread(c):
-    """Both wings raised and open -- the flap pose. Drawn behind the body (like
-    wing()) so the body overlaps their inner edge; the outer halves rise above
-    and beside the body to read clearly as spread wings."""
-    for wx in (44, 92):
-        c.alpha_composite(glossy(SIZE, lambda d, wx=wx, **kw: d.ellipse(ebox(wx, 78, 15, 33), **kw),
-                                 BLUE_DARK, BLUE_LT))
-        c.alpha_composite(glossy(SIZE, lambda d, wx=wx, **kw: d.ellipse(ebox(wx, 80, 9, 23), **kw),
-                                 BLUE, BLUE_LT))
-        c.alpha_composite(glossy(SIZE, lambda d, wx=wx, **kw: d.ellipse(ebox(wx, 96, 7, 11), **kw),
-                                 YELLOW, YELLOW_LT))
-
-def body(c):
-    c.alpha_composite(glossy(SIZE, lambda d, **kw: d.ellipse(ebox(68, 98, 34, 44), **kw),
-                             RED, RED_LIGHT, outline=RED_DARK, outline_width=SS))
-    c.alpha_composite(glossy(SIZE, lambda d, **kw: d.ellipse(ebox(68, 113, 21, 27), **kw),
-                             ORANGE, ORANGE_LT))
-
-def head(c, dx=0, dy=0, tilt=0):
-    hx, hy = 70 + dx + tilt, 56 + dy
-    c.alpha_composite(glossy(SIZE, lambda d, **kw: d.ellipse(ebox(hx, hy, 26, 26), **kw),
-                             RED, RED_LIGHT, outline=RED_DARK, outline_width=SS))
-    d = ImageDraw.Draw(c)
-    d.ellipse(ebox(hx - 9, hy - 3, 9, 9), fill=WHITE, outline=(222, 224, 228, 255), width=max(1, SS // 2))
-    return hx, hy
-
-def eye(c, hx, hy, tilt=0, closed=False):
-    ex, ey = hx - 9 + tilt / 2, hy - 3
-    d = ImageDraw.Draw(c)
-    if closed:
-        d.line(pts([(ex - 4.5, ey), (ex + 4.5, ey)]), fill=BLACK, width=2 * SS)
-        d.ellipse(ebox(ex - 4.5, ey, 1.1, 1.1), fill=BLACK)
-        d.ellipse(ebox(ex + 4.5, ey, 1.1, 1.1), fill=BLACK)
-    else:
-        d.ellipse(ebox(ex, ey, 4, 4), fill=BLACK)
-        d.ellipse(ebox(ex - 1.3, ey - 1.3, 1.3, 1.3), fill=WHITE)
-
-def beak(c, hx, hy, open_amount=4):
-    bx, by = hx + 16, hy + 6
-    c.alpha_composite(glossy(
-        SIZE, lambda d, **kw: d.polygon(pts([(bx - 6, by - 6), (bx + 17, by - open_amount), (bx - 6, by + 2)]), **kw),
-        ORANGE, ORANGE_LT, hl_rel=(-0.4, -0.45), hl_radius_rel=0.5))
-    c.alpha_composite(glossy(
-        SIZE, lambda d, **kw: d.polygon(pts([(bx - 6, by + 2), (bx + 15, by + open_amount + 2), (bx - 6, by + 12)]), **kw),
-        BEAK, (150, 150, 160, 255), hl_rel=(-0.4, -0.3), hl_radius_rel=0.5))
-
-def crest(c, hx, hy, tilt=0):
-    c.alpha_composite(glossy(
-        SIZE, lambda d, **kw: d.polygon(pts([(hx - 6 + tilt, hy - 24), (hx + 2, hy - 37), (hx + 6 + tilt, hy - 22)]), **kw),
-        RED_DARK, RED_LIGHT, hl_rel=(-0.2, -0.6), hl_radius_rel=0.4))
-    c.alpha_composite(glossy(
-        SIZE, lambda d, **kw: d.polygon(pts([(hx + 2 + tilt, hy - 25), (hx + 10, hy - 35), (hx + 12 + tilt, hy - 20)]), **kw),
-        YELLOW, YELLOW_LT, hl_rel=(-0.2, -0.6), hl_radius_rel=0.4))
-
-# --- Frames ------------------------------------------------------------------
-
-def parrot_base():
-    """Transparent bird-on-perch, no scene behind it."""
-    c = layer()
-    branch(c)
-    tail(c)
-    wing(c)
-    body(c)
-    return c
-
-def finish(parrot):
-    """Add the contour rim around the bird, then drop it onto its contact shadow."""
-    out = contact_shadow()
-    out.alpha_composite(with_rim(parrot))
+def shift(a, dx, dy):
+    out = np.zeros_like(a)
+    h, w = a.shape[:2]
+    out[max(dy, 0):h + min(dy, 0), max(dx, 0):w + min(dx, 0)] = \
+        a[max(-dy, 0):h + min(-dy, 0), max(-dx, 0):w + min(-dx, 0)]
     return out
 
-def make_idle():
-    c = parrot_base()
-    hx, hy = head(c)
-    crest(c, hx, hy)
-    eye(c, hx, hy)
-    beak(c, hx, hy, open_amount=3)
-    return finish(c)
 
-def make_blink():
-    c = parrot_base()
-    hx, hy = head(c)
-    crest(c, hx, hy)
-    eye(c, hx, hy, closed=True)
-    beak(c, hx, hy, open_amount=3)
-    return finish(c)
+def align(cell, ref, branch_y):
+    """Shift `cell` so its branch and tail land on those of the neutral pose."""
+    m, r = cell[branch_y:, :, 3] > 128, ref[branch_y:, :, 3] > 128
+    best = (-1, 0, 0)
+    for dy in range(-20, 21):
+        for dx in range(-24, 25):
+            same = int((shift(m, dx, dy) == r).sum())
+            best = max(best, (same, dx, dy))
+    return shift(cell, best[1], best[2]), best[1:]
 
-def make_tilt():
-    c = parrot_base()
-    hx, hy = head(c, tilt=8, dy=-2)
-    crest(c, hx, hy, tilt=8)
-    eye(c, hx, hy, tilt=8)
-    beak(c, hx, hy, open_amount=3)
-    return finish(c)
 
-def make_speak(open_amount):
-    c = parrot_base()
-    hx, hy = head(c)
-    crest(c, hx, hy)
-    eye(c, hx, hy)
-    beak(c, hx, hy, open_amount=open_amount)
-    return finish(c)
+def bird(prefix, spec):
+    cells = load_cells(prefix)
+    ref = cells['idle']
+    source = [c for c, _ in spec['colours']]
+    colours = [c for _, c in spec['colours']] + [(0, 0, 0)]     # last entry = transparent
+    x0, y0, x1, y1 = spec['crop']
+    size = (round((x1 - x0) * spec['scale']), round((y1 - y0) * spec['scale']))
+    frames = {}
+    for name, (_, _, part) in POSES.items():
+        cell = ref
+        if part:
+            cell, moved = align(cells[name], ref, spec['branch_y'])
+            print('%-8s shifted %s' % (name, moved))
+            cut = spec['head_y'] if part == 'head' else spec['branch_y']
+            cell = np.concatenate([cell[:cut], ref[cut:]])
+        im = cell[y0:y1, x0:x1]
+        a = im[..., 3:] / 255
+        prem = Image.fromarray(np.concatenate([im[..., :3] * a, im[..., 3:]], -1).round().astype(np.uint8), 'RGBA')
+        small = np.array(prem.resize(size, Image.BOX)).astype(float)
+        alpha = small[..., 3:] / 255
+        rgb = np.clip(small[..., :3] / np.maximum(alpha, 1 / 255), 0, 255)
+        idx = nearest(rgb, source)
+        idx[rgb.max(-1) < spec['black']] = 0
+        idx[alpha[..., 0] < 0.5] = len(colours) - 1
+        frame = np.full((BIRD_H, BIRD_W), len(colours) - 1, np.uint8)
+        frame[BIRD_H - size[1]:, :size[0]] = idx
+        frames[name] = frame
+    # One common horizontal crop for all poses with folded wings.
+    solid = np.zeros(BIRD_W, bool)
+    for n, f in frames.items():
+        if n not in WIDE:
+            solid |= (f != len(colours) - 1).any(0)
+    lo, hi = np.where(solid)[0][[0, -1]]
+    lo -= lo % 2
+    hi = lo + -(-(hi + 1 - lo) // 8) * 8              # a whole number of 4-byte rows
+    for n, f in frames.items():
+        save_indexed('%s_%s.png' % (prefix, n), np.ascontiguousarray(f if n in WIDE else f[:, lo:hi]), colours, True)
+    print('%s: BIRD_W %d  BIRD_H %d  folded_x %d' % (prefix, BIRD_W, BIRD_H, lo))
 
-def make_flap():
-    """Wings-open flap pose: same body/head as idle but spread wings instead of
-    the single folded wing."""
-    c = layer()
-    branch(c)
-    tail(c)
-    wing_spread(c)
-    body(c)
-    hx, hy = head(c)
-    crest(c, hx, hy)
-    eye(c, hx, hy)
-    beak(c, hx, hy, open_amount=3)
-    return finish(c)
 
-# --- Action-bar button icons (white glyphs on the black bar) -----------------
+def jungle():
+    im = Image.open(os.path.join(ART, 'jungle.png')).convert('RGB')
+    w = round(im.height * CONTENT_W / SCREEN_H)
+    left = (im.width - w) // 2
+    im = im.crop((left, 0, left + w, im.height)).resize((CONTENT_W, SCREEN_H), Image.BOX)
+    index = nearest(np.array(im), [source for source, _ in JUNGLE])
+    save_indexed('jungle_bg.png', index, [colour for _, colour in JUNGLE], False)
 
-AICON = 20  # logical action-bar icon size
 
-def aicon():
-    return Image.new('RGBA', (AICON * SS, AICON * SS), (0, 0, 0, 0))
+# --- Action-bar icons: white on the bar, drawn on the pixel grid -------------
 
-def make_icon_talk():
-    """Microphone -- SELECT dictates a sentence to speak."""
-    c = aicon()
-    d = ImageDraw.Draw(c)
-    d.rounded_rectangle(ebox(10, 8, 3, 5), radius=3 * SS, fill=WHITE)   # capsule body
-    d.arc(ebox(10, 9, 5, 6), start=20, end=160, fill=WHITE, width=2 * SS)  # holder
-    d.line(pts([(10, 15), (10, 17)]), fill=WHITE, width=2 * SS)         # stem
-    d.line(pts([(7, 17), (13, 17)]), fill=WHITE, width=2 * SS)          # base
-    return c
+def icon(name, draw):
+    im = Image.new('P', (22, 22), 1)
+    im.putpalette([255, 255, 255, 0, 0, 0])
+    draw(ImageDraw.Draw(im))
+    im.save(os.path.join(HERE, name), transparency=1, bits=1)
+    print('wrote', name)
 
-def make_icon_ask():
-    """Question mark -- UP asks the AI."""
-    c = aicon()
-    d = ImageDraw.Draw(c)
-    f = ImageFont.truetype(FONT_BOLD, 16 * SS)
-    bbox = d.textbbox((0, 0), '?', font=f)
-    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    d.text(((AICON * SS - tw) / 2 - bbox[0], (AICON * SS - th) / 2 - bbox[1]), '?', font=f, fill=WHITE)
-    return c
 
-def make_icon_phrases():
-    """A short list -- DOWN opens the quick-phrase menu."""
-    c = aicon()
-    d = ImageDraw.Draw(c)
-    for y in (6, 10, 14):
-        d.rounded_rectangle(ebox(10, y, 6, 1.1), radius=1 * SS, fill=WHITE)
-    return c
+def draw_ask(d):                       # speech bubble with a question mark
+    d.rounded_rectangle([0, 1, 21, 16], 4, fill=0)
+    d.polygon([(4, 16), (4, 21), (10, 16)], fill=0)
+    for box in ([8, 4, 13, 5], [7, 5, 8, 6], [13, 5, 14, 8], [11, 8, 13, 9], [10, 9, 11, 10], [10, 12, 11, 13]):
+        d.rectangle(box, fill=1)
 
-def save(img, name, scale=1.0):
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
-    small = img.resize((img.width // SS, img.height // SS), Image.LANCZOS)
-    if scale != 1.0:
-        small = small.resize((round(small.width * scale), round(small.height * scale)), Image.LANCZOS)
-    small.save(out)
-    print('wrote', out, small.size)
+
+def draw_talk(d):                      # microphone
+    d.rounded_rectangle([7, 0, 14, 12], 3, fill=0)
+    d.line([(4, 8), (4, 11), (7, 15), (14, 15), (17, 11), (17, 8)], fill=0, width=2)
+    d.rectangle([10, 15, 11, 19], fill=0)
+    d.rectangle([6, 19, 15, 20], fill=0)
+
+
+def draw_phrases(d):                   # list
+    for y in (3, 9, 15):
+        d.rectangle([1, y, 3, y + 2], fill=0)
+        d.rectangle([6, y, 20, y + 2], fill=0)
+
+
+def draw_stop(d):
+    d.rounded_rectangle([4, 4, 17, 17], 2, fill=0)
+
 
 if __name__ == '__main__':
-    save(make_idle(), 'parrot_idle.png', PARROT_SCALE)
-    save(make_blink(), 'parrot_blink.png', PARROT_SCALE)
-    save(make_tilt(), 'parrot_tilt.png', PARROT_SCALE)
-    save(make_speak(2), 'parrot_speak_1.png', PARROT_SCALE)
-    save(make_speak(9), 'parrot_speak_2.png', PARROT_SCALE)
-    save(make_flap(), 'parrot_flap.png', PARROT_SCALE)
-    # menu_icon.png comes from tools/gen_icon.py (pixel art for the grey launcher)
-    save(make_icon_talk(), 'action_talk.png')
-    save(make_icon_ask(), 'action_ask.png')
-    save(make_icon_phrases(), 'action_phrases.png')
+    for name, spec in BIRDS.items():
+        bird(name, spec)
+    jungle()
+    icon('action_ask.png', draw_ask)
+    icon('action_talk.png', draw_talk)
+    icon('action_phrases.png', draw_phrases)
+    icon('action_stop.png', draw_stop)

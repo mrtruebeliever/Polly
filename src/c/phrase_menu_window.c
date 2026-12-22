@@ -10,16 +10,44 @@ static uint16_t prv_num_rows(MenuLayer *menu, uint16_t section_index, void *ctx)
   return config_preset_count();
 }
 
-// Stated explicitly (rather than left to the default) so touch hit-testing and
-// drawing agree on where a row starts and ends.
-#define ROW_HEIGHT 44
+// Rows grow with their phrase, up to three lines, so a phrase can be recognised
+// before it is spoken. Measured once per opening: touch hit-testing and drawing
+// both ask for the heights often.
+#define ROW_MAX_LINES 3
+#define ROW_PAD_X 10
+#define ROW_PAD_Y 8
+#define ROW_MIN_HEIGHT 44
+static int16_t s_text_height[CONFIG_PRESET_SLOTS];
+
+static GFont prv_font(void) {
+  return fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD);
+}
+
+static void prv_measure_rows(int width) {
+  for (int i = 0; i < config_preset_count(); i++) {
+    s_text_height[i] = graphics_text_layout_get_content_size(
+        config_preset_phrase(i), prv_font(), GRect(0, 0, width - 2 * ROW_PAD_X, 24 * ROW_MAX_LINES + 8),
+        GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft).h;
+  }
+}
 
 static int16_t prv_cell_height(MenuLayer *menu, MenuIndex *cell_index, void *ctx) {
-  return ROW_HEIGHT;
+  int16_t h = s_text_height[cell_index->row] + 2 * ROW_PAD_Y;
+  return h < ROW_MIN_HEIGHT ? ROW_MIN_HEIGHT : h;
 }
 
 static void prv_draw_row(GContext *gctx, const Layer *cell_layer, MenuIndex *cell_index, void *ctx) {
-  menu_cell_basic_draw(gctx, cell_layer, config_preset_phrase(cell_index->row), NULL, NULL);
+  GRect bounds = layer_get_bounds(cell_layer);
+  int16_t text_h = s_text_height[cell_index->row];
+  // Gothic leaves its spare room above the letters: lift the text to centre it.
+  GRect box = GRect(ROW_PAD_X, (bounds.size.h - text_h) / 2 - 4, bounds.size.w - 2 * ROW_PAD_X, text_h + 6);
+  graphics_draw_text(gctx, config_preset_phrase(cell_index->row), prv_font(), box,
+                     GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+  if (cell_index->row + 1 < config_preset_count() && !menu_cell_layer_is_highlighted(cell_layer)) {
+    graphics_context_set_stroke_color(gctx, GColorLightGray);
+    graphics_draw_line(gctx, GPoint(ROW_PAD_X, bounds.size.h - 1),
+                       GPoint(bounds.size.w - ROW_PAD_X, bounds.size.h - 1));
+  }
 }
 
 static void prv_select(MenuLayer *menu, MenuIndex *cell_index, void *ctx) {
@@ -77,7 +105,9 @@ void phrase_menu_window_handle_touch(const TouchEvent *event) {
 
 static void prv_window_load(Window *window) {
   Layer *root = window_get_root_layer(window);
+  prv_measure_rows(layer_get_bounds(root).size.w);
   s_menu = menu_layer_create(layer_get_bounds(root));
+  menu_layer_set_highlight_colors(s_menu, GColorDarkGreen, GColorWhite);   // the jungle's green
   menu_layer_set_callbacks(s_menu, NULL, (MenuLayerCallbacks) {
     .get_num_rows = prv_num_rows,
     .get_cell_height = prv_cell_height,

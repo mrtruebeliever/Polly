@@ -70,40 +70,34 @@ def to_img(g):
 
 
 def art():
+    """Facing left like the parrot in the app: big hooked beak, white face, swept crest."""
     g = new()
-    # tail
-    tail = {(x, y) for y in range(17, 25) for x in range(N) if 2 + (y - 17) // 2 <= x <= 6 + (y - 17) // 3}
-    part(g, tail, lambda x, y: "c" if x < 4 + (y - 17) // 2 else "B")
+    # tail under the perch
+    part(g, {(x, y) for y in range(21, 25) for x in range(12, 17)}, lambda x, y: "B" if x in (12, 16) else "R")
     # body with wing
-    body = ell(9, 16, 6, 6.5)
-    part(g, body, "R")
-    wing = ell(7.5, 17, 4, 5)
-    part(g, wing, lambda x, y: "y" if y < 15 else ("c" if y < 19 else "B"))
-    # head
-    head = disc(13, 8, 6.4)
-    part(g, head, lambda x, y: "o" if (x - 10) ** 2 + (y - 4) ** 2 < 5 else "R")
-    # white face patch + eye
-    patch = ell(15.5, 8, 3, 3.2)
-    for (x, y) in patch:
-        g[y][x] = "W"
-    for (x, y) in ((15, 7), (16, 7), (15, 8), (16, 8)):
-        g[y][x] = "K"
-    g[7][15] = "W"
-    # beak: hooked upper, dark lower
-    up = {(19, 6), (20, 6), (21, 6), (19, 7), (20, 7), (21, 7), (22, 7), (19, 8), (20, 8),
-          (21, 8), (22, 8), (23, 8), (19, 9), (20, 9), (21, 9), (22, 9), (23, 9), (23, 10), (22, 10)}
-    part(g, up, lambda x, y: "W" if y < 8 and x < 21 else "L")
-    low = {(19, 11), (20, 11), (21, 11), (19, 12), (20, 12)}
-    part(g, low, "D")
-    # crest
-    for (x, y) in ((9, 1), (10, 1), (8, 2), (9, 2)):
+    part(g, ell(13.5, 16.5, 5.5, 5.5), "R")
+    part(g, ell(17, 17, 3.6, 4.2), lambda x, y: "r" if y < 15 else ("Y" if y < 18 else "B"))
+    # crest: three feathers swept back
+    crest = {(16, 1), (17, 1), (18, 1), (17, 2), (18, 2), (17, 3), (18, 4), (19, 4), (20, 4), (21, 4),
+             (18, 5), (19, 5), (20, 5), (18, 7), (19, 7), (20, 8), (19, 8), (18, 8)}
+    part(g, crest, "R")
+    head = disc(13, 8, 6.2)
+    part(g, head, "R")
+    for (x, y) in crest:
         g[y][x] = "R"
-    for (x, y) in ((8, 0), (9, 0), (10, 0), (11, 0), (7, 1), (11, 1), (7, 2)):
-        if g[y][x] == ".":
-            g[y][x] = "K"
+    # white face + eye
+    for (x, y) in ell(13, 8, 3.4, 3.4):
+        g[y][x] = "W"
+    for (x, y) in disc(13, 8, 1.5):
+        g[y][x] = "K"
+    g[7][13] = "W"
+    # beak: pale hooked upper, dark lower
+    part(g, {(6, 11), (7, 11), (8, 11), (6, 12), (7, 12), (8, 12)}, "D")
+    part(g, ell(5.5, 7.5, 3.6, 2.6) | {(2, 9), (3, 9), (2, 10), (3, 10), (3, 11)}, "W")
     # feet on a perch
-    part(g, rect(8, 23, 23, 23), "N")
-    for x in (10, 13):
+    part(g, rect(5, 22, 21, 22), "N")
+    for x in (11, 15):
+        g[21][x] = "D"
         g[22][x] = "D"
     return g
 

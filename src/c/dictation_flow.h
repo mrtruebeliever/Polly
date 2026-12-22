@@ -29,6 +29,7 @@ void dictation_flow_deinit(void);
 // True if a session could be created (mic + paired phone w/ dictation support).
 bool dictation_flow_is_available(void);
 
-// Shows the system dictation UI. `callback` fires once with the outcome.
+// Shows the system dictation UI. `always_check` has the user confirm the text even when
+// the settings say to skip that. `callback` fires once with the outcome.
 // No-op (silently ignored) if a session is already in progress.
-void dictation_flow_start(DictationResultCallback callback);
+void dictation_flow_start(DictationResultCallback callback, bool always_check);

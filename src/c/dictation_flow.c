@@ -1,4 +1,5 @@
 #include "dictation_flow.h"
+#include "config.h"
 
 // +1 for the NUL terminator the session writes alongside the capped text.
 #define SESSION_BUFFER_SIZE (TRANSCRIPT_MAX_CHARS + 1)
@@ -50,7 +51,6 @@ void dictation_flow_init(void) {
   s_session = PBL_IF_MICROPHONE_ELSE(
       dictation_session_create(SESSION_BUFFER_SIZE, prv_status_cb, NULL), NULL);
   if (s_session) {
-    dictation_session_enable_confirmation(s_session, true);
     dictation_session_enable_error_dialogs(s_session, true);
   }
 }
@@ -68,7 +68,7 @@ bool dictation_flow_is_available(void) {
   return s_session != NULL;
 }
 
-void dictation_flow_start(DictationResultCallback callback) {
+void dictation_flow_start(DictationResultCallback callback, bool always_check) {
   if (!callback || s_in_progress) {
     return;
   }
@@ -78,5 +78,6 @@ void dictation_flow_start(DictationResultCallback callback) {
   }
   s_callback = callback;
   s_in_progress = true;
+  dictation_session_enable_confirmation(s_session, always_check || !config_skip_confirm());
   dictation_session_start(s_session);
 }

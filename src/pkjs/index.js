@@ -1,14 +1,18 @@
 var Clay = require('pebble-clay');
-var clayConfig = require('./config.json');
+// The settings page follows the phone's language: Dutch or English.
+var phoneLanguage = (typeof navigator !== 'undefined' && navigator.language) || '';
+var clayConfig = /^nl/i.test(phoneLanguage) ? require('./config.nl.json') : require('./config.en.json');
 // autoHandleEvents off: Clay's own handlers would open the page a second time
 // and send every setting to the watch -- the API keys included -- next to the
 // filtered message the webviewclosed handler below sends.
 var clay = new Clay(clayConfig, null, { autoHandleEvents: false });
 var keys = require('message_keys');
+var codec = require('./speech_codec');
+var claude = require('./claude');
 
-var SAMPLE_RATE_HZ = 8000;
+var SAMPLE_RATE_HZ = 16000;      // what the watch's speaker runs at
 var CHUNK_SIZE = 1024;           // must match AUDIO_CHUNK_SIZE in audio_playback.h
-var AUDIO_FORMAT_8KHZ_8BIT = 0;  // SpeakerPcmFormat_8kHz_8bit, see audio_playback.c
+var AUDIO_FORMAT_ADPCM_16KHZ = 1; // see audio_playback.h
 
 // Ask-AI: the UP button dictates a question, we ask Google Gemini (free tier)
 // for a short answer, then feed that answer through the same Google-TTS speak()
@@ -16,161 +20,225 @@ var AUDIO_FORMAT_8KHZ_8BIT = 0;  // SpeakerPcmFormat_8kHz_8bit, see audio_playba
 // a free-tier limit of 0 now), is fast, and -- unlike 2.5-flash -- doesn't spend
 // the token budget on "thinking" by default. We still pin thinkingBudget to 0
 // below so the whole maxOutputTokens budget goes to the spoken answer.
+//
+// Google only serves the 2.5 models to projects that used them before; a newer key
+// gets a 404. Then we switch to 3.5-flash-lite for good. That one thinks minimally
+// by default, and may count it towards the limit, hence the wider one.
+var GEMINI_BASE = 'https://generativelanguage.googleapis.com/';
 var GEMINI_MODEL = 'gemini-2.5-flash-lite';
-var GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/' + GEMINI_MODEL + ':generateContent';
+var GEMINI_MODEL_NEW = 'gemini-3.5-flash-lite';
 var AI_MAX_TOKENS = 200;
+var AI_MAX_TOKENS_NEW = 400;
+
+var TTS_BASE = 'https://texttospeech.googleapis.com/';
 var AI_SYSTEM = 'You are Polly, a parrot voice assistant on a smartwatch. Answer in at most ' +
   '1-2 short spoken sentences. Plain text only -- no markdown, lists, code, or emoji. ' +
   'Be direct and friendly.';
 
-// Codes sent in TTS_ERROR -- the watch shows the same message for all of them,
-// these only matter for `pebble logs` diagnosis.
-var TTS_ERR_NO_KEY = 1;
-var TTS_ERR_REQUEST_FAILED = 2;
-var TTS_ERR_BAD_RESPONSE = 3;
-var TTS_ERR_STREAM_FAILED = 4;
+// Codes sent in TTS_ERROR; error_text() in src/c/polly.c words them.
+var ERR_NO_SPEECH_KEY = 1;
+var ERR_OFFLINE = 2;
+var ERR_BAD_RESPONSE = 3;
+var ERR_STREAM_FAILED = 4;
+var ERR_NO_AI_KEY = 5;
+var ERR_REFUSED = 6;
+var ERR_BUSY = 7;
+
+function errorForStatus(status) {
+  if (status === 429 || status >= 500) { return ERR_BUSY; }
+  return status >= 400 ? ERR_REFUSED : ERR_OFFLINE;
+}
+
+// Every TRANSCRIPT or QUESTION gets the next number. Replies to an older one are
+// dropped, so a question the user stopped cannot speak through the next.
+var currentRequest = 0;
+
+// A message can get lost when the watch is briefly busy. Sending it again is safe:
+// the watch ignores a chunk it already has.
+var SEND_TRIES = 3;
+
+function send(msg, onSent, onFailed) {
+  var tries = 0;
+  (function attempt() {
+    tries++;
+    Pebble.sendAppMessage(msg, function () {
+      if (onSent) { onSent(); }
+    }, function () {
+      if (tries < SEND_TRIES) {
+        setTimeout(attempt, 100 * tries);
+      } else if (onFailed) {
+        onFailed();
+      }
+    });
+  })();
+}
 
 function sendTtsError(code) {
+  streamState = null;
   var msg = {};
   msg[keys.TTS_ERROR] = code;
-  Pebble.sendAppMessage(msg);
+  send(msg);
 }
 
-// --- base64 (PebbleKit JS has no atob/Buffer) --------------------------------
+// --- Outbound: streamed speech -------------------------------------------------
 
-var BASE64_LOOKUP = (function () {
-  var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  var lookup = {};
-  for (var i = 0; i < chars.length; i++) { lookup[chars.charAt(i)] = i; }
-  return lookup;
-})();
-
-function base64Decode(b64) {
-  var bytes = [];
-  var buffer = 0, bits = 0;
-  for (var i = 0; i < b64.length; i++) {
-    var value = BASE64_LOOKUP[b64.charAt(i)];
-    if (value === undefined) { continue; } // '=' padding / whitespace
-    buffer = (buffer << 6) | value;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      bytes.push((buffer >> bits) & 0xff);
-    }
-  }
-  return bytes;
-}
-
-// --- WAV / PCM shaping --------------------------------------------------------
-
-// Google's LINEAR16 response is a WAV file. Scan its chunks for "data" rather
-// than assume the textbook 44-byte header -- an "fmt " chunk with extra fields
-// or a "LIST" chunk would shift it.
-function stripWavHeader(bytes) {
-  function chunkId(offset) {
-    return String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
-  }
-  if (bytes.length < 12 || chunkId(0) !== 'RIFF' || chunkId(8) !== 'WAVE') {
-    return bytes; // not a WAV -- assume already-raw PCM
-  }
-  var pos = 12;
-  while (pos + 8 <= bytes.length) {
-    var id = chunkId(pos);
-    var size = bytes[pos + 4] | (bytes[pos + 5] << 8) | (bytes[pos + 6] << 16) | (bytes[pos + 7] << 24);
-    var dataStart = pos + 8;
-    if (id === 'data') {
-      return bytes.slice(dataStart, dataStart + size);
-    }
-    pos = dataStart + size + (size & 1); // chunks are word-aligned
-  }
-  return bytes.slice(44); // fallback: textbook header size
-}
-
-// LINEAR16 is always 16-bit signed little-endian PCM -- Google's API has no
-// 8-bit option. Keeping just the high byte of each sample halves both the
-// reassembly buffer (matching the ~64KB AUDIO_MAX_BUFFER_BYTES budget that
-// audio_playback.h derived from 8kHz/8-bit) and the Bluetooth transfer, which
-// is the real bottleneck for streaming audio over AppMessage.
+// Credit-based streaming: the watch holds only a small ring buffer and grants us a
+// "highest chunk index you may send" (CHUNK_REQUEST) that it raises as it drains
+// the ring. We push chunks one by one up to that grant, then wait. This throttles
+// delivery to the playback rate and bounds the watch's memory.
 //
-// Dropping the low 8 bits is a 256x quantization: one output LSB spans 256 of
-// the input's levels. Plain truncation makes the rounding error track the
-// signal, which the ear hears as tonal buzz/ticking in quiet passages. We add
-// TPDF (triangular) dither -- two independent uniform sources summed, peaking
-// at +/-1 output LSB (= +/-256 input units) -- *before* quantizing. That
-// decorrelates the error into smooth white noise instead of patterned
-// distortion, and preserves sub-LSB detail statistically. Clamp afterwards:
-// dither can push a near-full-scale sample past the signed 8-bit range.
-function downsampleTo8Bit(pcm16) {
-  var out = [];
-  for (var i = 0; i + 1 < pcm16.length; i += 2) {
-    var sample = pcm16[i] | (pcm16[i + 1] << 8);
-    if (sample > 0x7fff) { sample -= 0x10000; } // two's complement -> signed
-    var dither = (Math.random() + Math.random() - 1) * 256; // TPDF, +/-1 LSB peak
-    var q = Math.floor((sample + dither) / 256);
-    if (q > 127) { q = 127; } else if (q < -128) { q = -128; }
-    out.push(q & 0xff);
-  }
-  return out;
+// The phrase is still growing while it plays: the pieces from splitText() arrive in
+// any order and are appended in theirs. Until the last one is in, the total length
+// told to the watch is an estimate (it only drives the scrolling of the bubble) and
+// a chunk that is not full yet stays here. AUDIO_DONE marks the total as exact.
+var streamState = null;
+
+function startStream(texts, cacheKey, persist) {
+  var chars = 0;
+  for (var i = 0; i < texts.length; i++) { chars += texts[i].length; }
+  streamState = {
+    texts: texts,
+    chars: chars,
+    pieces: [],            // PCM per piece, until it is encoded
+    encoded: 0,            // pieces encoded so far
+    encodedChars: 0,
+    codec: { predictor: 0, index: 0 },
+    data: new Uint8Array(0),
+    announced: false,      // the watch knows the format
+    finalSent: false,      // the watch knows the exact total
+    sentUpTo: 0,           // next chunk index to send
+    grantedMax: -1,        // highest index the watch has granted so far
+    sending: false,
+    cacheKey: cacheKey,
+    persist: persist
+  };
+  return streamState;
 }
 
-// --- Outbound: streamed PCM ---------------------------------------------------
+function appendData(s, more) {
+  var joined = new Uint8Array(s.data.length + more.length);
+  joined.set(s.data);
+  joined.set(more, s.data.length);
+  s.data = joined;
+}
 
-// Credit-based streaming: the watch holds only a small ring buffer and grants
-// us a "highest chunk index you may send" (CHUNK_REQUEST) that it raises as it
-// drains the ring. We push chunks (ACK-chained, so the inbox never overflows)
-// up to the current grant, then wait. This throttles delivery to the playback
-// rate and keeps watch memory bounded regardless of phrase length. Any failure
-// aborts the whole transfer -- a gap in the PCM just plays as noise.
-var streamState = null;
+function addPiece(s, index, pcm) {
+  s.pieces[index] = pcm;
+  while (s.encoded < s.texts.length && s.pieces[s.encoded]) {
+    appendData(s, codec.adpcmEncode(s.pieces[s.encoded], s.codec));
+    s.pieces[s.encoded] = null;
+    s.encodedChars += s.texts[s.encoded].length;
+    s.encoded++;
+  }
+  if (s.encoded === s.texts.length) { cacheSpeech(s.cacheKey, s.data, s.persist); }
+  pumpStream();
+}
+
+function nextMessage(s) {
+  var complete = s.encoded === s.texts.length;
+  var msg = {};
+  if (!s.announced || (complete && !s.finalSent)) {
+    if (!s.data.length) { return null; }
+    if (!s.announced) { msg[keys.AUDIO_FORMAT] = AUDIO_FORMAT_ADPCM_16KHZ; }
+    if (complete) { msg[keys.AUDIO_DONE] = 1; }
+    msg[keys.AUDIO_TOTAL_LEN] = complete ? s.data.length
+      : Math.round(s.data.length * s.chars / s.encodedChars);
+    return { msg: msg, sent: function () { s.announced = true; s.finalSent = complete; } };
+  }
+  var start = s.sentUpTo * CHUNK_SIZE;
+  var end = Math.min(start + CHUNK_SIZE, s.data.length);
+  if (s.sentUpTo > s.grantedMax || start >= end || (end - start < CHUNK_SIZE && !complete)) {
+    return null;
+  }
+  msg[keys.AUDIO_CHUNK_INDEX] = s.sentUpTo;
+  msg[keys.AUDIO_CHUNK] = Array.prototype.slice.call(s.data.subarray(start, end));
+  return { msg: msg, sent: function () { s.sentUpTo++; } };
+}
 
 function pumpStream() {
   var s = streamState;
-  if (!s || s.sending) {
-    return;
-  }
-  if (s.sentUpTo > s.grantedMax || s.sentUpTo >= s.chunkCount) {
-    if (s.sentUpTo >= s.chunkCount) {
-      streamState = null;  // everything sent; the watch drives playback to the end
-    }
-    return;
-  }
-  var i = s.sentUpTo;
-  var start = i * CHUNK_SIZE;
-  var msg = {};
-  msg[keys.AUDIO_CHUNK_INDEX] = i;
-  msg[keys.AUDIO_CHUNK] = s.pcm.slice(start, start + CHUNK_SIZE);
+  if (!s || s.sending) { return; }
+  var next = nextMessage(s);
+  if (!next) { return; }
   s.sending = true;
-  Pebble.sendAppMessage(msg, function () {
-    if (streamState !== s) { return; }  // aborted/superseded mid-send
+  send(next.msg, function () {
     s.sending = false;
-    s.sentUpTo = i + 1;
-    pumpStream();
+    next.sent();
+    if (streamState === s) { pumpStream(); }
   }, function () {
-    console.log('polly: audio chunk ' + i + ' send failed');
-    streamState = null;
-    sendTtsError(TTS_ERR_STREAM_FAILED);
+    if (streamState !== s) { return; }  // superseded mid-send
+    console.log('polly: audio send failed');
+    sendTtsError(ERR_STREAM_FAILED);
   });
 }
 
-function streamAudio(pcmBytes) {
-  var total = pcmBytes.length;
-  streamState = {
-    pcm: pcmBytes,
-    total: total,
-    chunkCount: Math.ceil(total / CHUNK_SIZE),
-    sentUpTo: 0,      // next chunk index to send
-    grantedMax: -1,   // highest index the watch has granted so far
-    sending: false
-  };
-  var head = {};
-  head[keys.AUDIO_FORMAT] = AUDIO_FORMAT_8KHZ_8BIT;
-  head[keys.AUDIO_TOTAL_LEN] = total;
-  // Announce the size, then wait for the watch's first CHUNK_REQUEST.
-  Pebble.sendAppMessage(head, function () {}, function () {
-    console.log('polly: audio header send failed');
-    streamState = null;
-    sendTtsError(TTS_ERR_STREAM_FAILED);
-  });
+// --- Speech cache ---------------------------------------------------------------
+
+// Said before: no need to ask Google again. The last few texts are kept in memory;
+// quick phrases also survive a restart of the app.
+var CACHE_ENTRIES = 8;
+var CACHE_ENTRIES_KEPT = 5;       // one per quick phrase, and "Sent to Claude"
+var CACHE_MAX_BYTES = 160 * 1024; // about 20 seconds
+var speechCache = [];             // newest first: { key, data }
+
+function cachedSpeech(key) {
+  for (var i = 0; i < speechCache.length; i++) {
+    if (speechCache[i].key === key) {
+      speechCache.unshift(speechCache.splice(i, 1)[0]);
+      return speechCache[0].data;
+    }
+  }
+  return null;
+}
+
+function loadKeptSpeech() {
+  try { return JSON.parse(localStorage.getItem('SPEECH_CACHE')) || []; } catch (e) { return []; }
+}
+
+function cacheSpeech(key, data, persist) {
+  if (data.length > CACHE_MAX_BYTES) { return; }
+  if (!cachedSpeech(key)) {
+    speechCache.unshift({ key: key, data: data });
+    speechCache.length = Math.min(speechCache.length, CACHE_ENTRIES);
+  }
+  if (!persist) { return; }
+  var kept = loadKeptSpeech().filter(function (entry) { return entry.key !== key; });
+  var chars = [];
+  // Stored as text, one character per byte, shifted past the control characters.
+  for (var i = 0; i < data.length; i++) { chars.push(String.fromCharCode(data[i] + 256)); }
+  kept.unshift({ key: key, data: chars.join('') });
+  try {
+    localStorage.setItem('SPEECH_CACHE', JSON.stringify(kept.slice(0, CACHE_ENTRIES_KEPT)));
+  } catch (e) {
+    console.log('polly: no room to keep the phrase');
+  }
+}
+
+loadKeptSpeech().reverse().forEach(function (entry) {
+  var data = new Uint8Array(entry.data.length);
+  for (var i = 0; i < data.length; i++) { data[i] = entry.data.charCodeAt(i) - 256; }
+  speechCache.unshift({ key: entry.key, data: data });
+});
+
+// --- Warming up -----------------------------------------------------------------
+
+// Setting up a secure connection takes a few hundred milliseconds on a mobile
+// network. The watch announces that text is coming (WARM_UP) when the microphone or
+// the phrase menu opens; an empty request then has the connection ready by the time
+// it is needed. No key or text is sent, and the reply (a 404) does not matter.
+var WARM_UP_AI = 2;               // set when the AI will be asked too
+var WARM_UP_INTERVAL_MS = 60000;  // the connection stays open at least this long
+var warmedAt = {};
+
+function warmUp(url) {
+  var now = Date.now();
+  if (warmedAt[url] && now - warmedAt[url] < WARM_UP_INTERVAL_MS) { return; }
+  warmedAt[url] = now;
+  var xhr = new XMLHttpRequest();
+  xhr.open('GET', url);
+  xhr.timeout = 10000;
+  xhr.onerror = xhr.ontimeout = function () { warmedAt[url] = 0; };
+  xhr.send();
 }
 
 // --- TTS call -----------------------------------------------------------------
@@ -185,53 +253,107 @@ function languageCodeFromVoiceName(name) {
   return match ? match[1] : null;
 }
 
-function speak(text) {
+function voiceLanguageCode() {
+  var voiceName = localStorage.getItem('VOICE_NAME') || '';
+  return (voiceName && languageCodeFromVoiceName(voiceName))
+    || localStorage.getItem('VOICE_LANG') || 'en-US';
+}
+
+// `persist`: keep the sound for next time (quick phrases).
+function speak(text, request, persist) {
   var apiKey = localStorage.getItem('TTS_API_KEY') || '';
   if (!apiKey) {
     console.log('polly: no TTS API key configured');
-    sendTtsError(TTS_ERR_NO_KEY);
+    sendTtsError(ERR_NO_SPEECH_KEY);
     return;
   }
 
   var voiceName = localStorage.getItem('VOICE_NAME') || '';
-  var languageCode = (voiceName && languageCodeFromVoiceName(voiceName))
-    || localStorage.getItem('VOICE_LANG') || 'en-US';
+  var languageCode = voiceLanguageCode();
   var voice = { languageCode: languageCode };
   if (voiceName) { voice.name = voiceName; }
 
-  var url = 'https://texttospeech.googleapis.com/v1/text:synthesize?key=' + encodeURIComponent(apiKey);
-  var body = JSON.stringify({
-    input: { text: text },
-    voice: voice,
-    audioConfig: { audioEncoding: 'LINEAR16', sampleRateHertz: SAMPLE_RATE_HZ }
+  var cacheKey = languageCode + '|' + voiceName + '|' + text;
+  var known = cachedSpeech(cacheKey);
+  var texts = known ? [text] : codec.splitText(text);
+  if (!texts.length) {
+    sendTtsError(ERR_BAD_RESPONSE);
+    return;
+  }
+  var s = startStream(texts, cacheKey, persist);
+  if (known) {
+    s.data = known;
+    s.encoded = 1;
+    s.encodedChars = s.chars;
+    pumpStream();
+    return;
+  }
+  var started = Date.now();
+  texts.forEach(function (piece, index) {
+    // A later piece may be tried twice: Polly is still talking, so there is time.
+    synthesize(apiKey, piece, voice, true, index ? 1 : 0, request, function (pcm) {
+      if (streamState !== s) { return; }
+      console.log('polly: speech ' + (index + 1) + '/' + texts.length + ' after ' + (Date.now() - started) + ' ms');
+      addPiece(s, index, pcm);
+    });
   });
+}
+
+var RETRY_DELAY_MS = 500;
+
+// `profile`: have Google tune the sound for a watch's small speaker. Not every voice
+// supports it; those answer 400, and get asked again without.
+function synthesize(apiKey, text, voice, profile, retries, request, onPcm) {
+  function failed(code) {
+    if (retries > 0 && (code === ERR_OFFLINE || code === ERR_BUSY)) {
+      setTimeout(function () {
+        if (request !== currentRequest) { return; }
+        synthesize(apiKey, text, voice, profile, retries - 1, request, onPcm);
+      }, RETRY_DELAY_MS);
+    } else {
+      failRequest(code);
+    }
+  }
+
+  var audioConfig = { audioEncoding: 'LINEAR16', sampleRateHertz: SAMPLE_RATE_HZ };
+  if (profile) { audioConfig.effectsProfileId = ['wearable-class-device']; }
 
   var xhr = new XMLHttpRequest();
-  xhr.open('POST', url);
+  xhr.open('POST', TTS_BASE + 'v1/text:synthesize?key=' + encodeURIComponent(apiKey));
   xhr.setRequestHeader('Content-Type', 'application/json');
   xhr.timeout = 20000;
   xhr.onload = function () {
+    if (request !== currentRequest) { return; }
+    if (xhr.status === 400 && profile) {
+      synthesize(apiKey, text, voice, false, retries, request, onPcm);
+      return;
+    }
     if (xhr.status < 200 || xhr.status >= 300) {
       console.log('polly: TTS HTTP ' + xhr.status + ': ' + xhr.responseText);
-      sendTtsError(TTS_ERR_REQUEST_FAILED);
+      failed(errorForStatus(xhr.status));
       return;
     }
     var pcm = null;
     try {
-      var audioContent = JSON.parse(xhr.responseText).audioContent;
-      pcm = downsampleTo8Bit(stripWavHeader(base64Decode(audioContent)));
+      pcm = codec.stripWavHeader(codec.base64Decode(JSON.parse(xhr.responseText).audioContent));
     } catch (e) {
       console.log('polly: TTS response parse error: ' + e);
     }
     if (!pcm || !pcm.length) {
-      sendTtsError(TTS_ERR_BAD_RESPONSE);
+      failed(ERR_BAD_RESPONSE);
       return;
     }
-    streamAudio(pcm);
+    onPcm(pcm);
   };
-  xhr.onerror = function () { console.log('polly: TTS request failed'); sendTtsError(TTS_ERR_REQUEST_FAILED); };
-  xhr.ontimeout = function () { console.log('polly: TTS request timed out'); sendTtsError(TTS_ERR_REQUEST_FAILED); };
-  xhr.send(body);
+  xhr.onerror = function () { if (request !== currentRequest) { return; } console.log('polly: TTS request failed'); failed(ERR_OFFLINE); };
+  xhr.ontimeout = function () { if (request !== currentRequest) { return; } console.log('polly: TTS request timed out'); failed(ERR_OFFLINE); };
+  xhr.send(JSON.stringify({ input: { text: text }, voice: voice, audioConfig: audioConfig }));
+}
+
+// Reports once, however many pieces fail, and drops the replies still under way.
+function failRequest(code) {
+  currentRequest++;
+  sendTtsError(code);
 }
 
 // --- Ask-AI call --------------------------------------------------------------
@@ -239,36 +361,43 @@ function speak(text) {
 function sendAnswer(text) {
   var msg = {};
   msg[keys.ANSWER] = text;
-  Pebble.sendAppMessage(msg);  // lets the watch show the answer in the bubble while it speaks
+  send(msg);  // lets the watch show the answer in the bubble while it speaks
 }
 
-function askAI(question) {
+function askAI(question, request) {
   var apiKey = localStorage.getItem('GEMINI_API_KEY') || '';
   if (!apiKey) {
     console.log('polly: no Gemini API key configured');
-    sendTtsError(TTS_ERR_NO_KEY);
+    sendTtsError(ERR_NO_AI_KEY);
     return;
   }
 
+  var isNew = localStorage.getItem('GEMINI_NEW_FOR') === apiKey;
+  var config = { maxOutputTokens: isNew ? AI_MAX_TOKENS_NEW : AI_MAX_TOKENS, temperature: 0.7 };
+  if (!isNew) { config.thinkingConfig = { thinkingBudget: 0 }; }  // no thinking -> budget goes to the answer
   var body = JSON.stringify({
     system_instruction: { parts: [{ text: AI_SYSTEM }] },
     contents: [{ role: 'user', parts: [{ text: question }] }],
-    generationConfig: {
-      maxOutputTokens: AI_MAX_TOKENS,
-      temperature: 0.7,
-      thinkingConfig: { thinkingBudget: 0 }   // no thinking -> budget goes to the answer
-    }
+    generationConfig: config
   });
+  var started = Date.now();
 
   var xhr = new XMLHttpRequest();
   // Key goes in the query string, same as the Google TTS call.
-  xhr.open('POST', GEMINI_URL + '?key=' + encodeURIComponent(apiKey));
+  xhr.open('POST', GEMINI_BASE + 'v1beta/models/' + (isNew ? GEMINI_MODEL_NEW : GEMINI_MODEL) +
+    ':generateContent?key=' + encodeURIComponent(apiKey));
   xhr.setRequestHeader('Content-Type', 'application/json');
   xhr.timeout = 25000;
   xhr.onload = function () {
+    if (request !== currentRequest) { return; }
+    if (xhr.status === 404 && !isNew) {
+      localStorage.setItem('GEMINI_NEW_FOR', apiKey);
+      askAI(question, request);
+      return;
+    }
     if (xhr.status < 200 || xhr.status >= 300) {
       console.log('polly: AI HTTP ' + xhr.status + ': ' + xhr.responseText);
-      sendTtsError(TTS_ERR_REQUEST_FAILED);
+      sendTtsError(errorForStatus(xhr.status));
       return;
     }
     var answer = null;
@@ -286,16 +415,40 @@ function askAI(question) {
       console.log('polly: AI response parse error: ' + e);
     }
     if (!answer || !answer.length) {
-      sendTtsError(TTS_ERR_BAD_RESPONSE);
+      sendTtsError(ERR_BAD_RESPONSE);
       return;
     }
     answer = answer.trim();
+    console.log('polly: answer after ' + (Date.now() - started) + ' ms');
     sendAnswer(answer);
-    speak(answer);
+    speak(answer, request);
   };
-  xhr.onerror = function () { console.log('polly: AI request failed'); sendTtsError(TTS_ERR_REQUEST_FAILED); };
-  xhr.ontimeout = function () { console.log('polly: AI request timed out'); sendTtsError(TTS_ERR_REQUEST_FAILED); };
+  xhr.onerror = function () { if (request !== currentRequest) { return; } console.log('polly: AI request failed'); sendTtsError(ERR_OFFLINE); };
+  xhr.ontimeout = function () { if (request !== currentRequest) { return; } console.log('polly: AI request timed out'); sendTtsError(ERR_OFFLINE); };
   xhr.send(body);
+}
+
+// --- Send to Claude -------------------------------------------------------------
+
+// Spoken, so in the language of the voice. Has to fit s_confirmation in polly.c.
+var CLAUDE_SENT_TEXT = {
+  nl: 'Verstuurd naar Claude.',
+  en: 'Sent to Claude.',
+  de: 'An Claude gesendet.',
+  fr: 'Envoyé à Claude.',
+  es: 'Enviado a Claude.'
+};
+
+function sendToClaude(text, request) {
+  claude.send(text, function (code) {
+    if (request !== currentRequest) { return; }
+    var msg = {};
+    msg[keys.CLAUDE_RESULT] = code;
+    if (code === claude.OK) {
+      msg[keys.ANSWER] = CLAUDE_SENT_TEXT[voiceLanguageCode().slice(0, 2).toLowerCase()] || CLAUDE_SENT_TEXT.en;
+    }
+    send(msg);
+  });
 }
 
 // --- Lifecycle ----------------------------------------------------------------
@@ -304,8 +457,9 @@ Pebble.addEventListener('showConfiguration', function () {
   Pebble.openURL(clay.generateUrl());
 });
 
-// Watch -> phone: either a QUESTION (UP button -> ask AI, then speak the answer)
-// or a TRANSCRIPT (SELECT dictation / preset phrase -> speak verbatim).
+// Watch -> phone: a QUESTION (UP button -> ask AI, then speak the answer), a
+// TRANSCRIPT (SELECT dictation -> speak verbatim) or a PHRASE (the same, for a quick
+// phrase: its sound is kept). Or a CLAUDE_MESSAGE (UP held -> Claude plugin).
 Pebble.addEventListener('appmessage', function (e) {
   var d = (e && e.payload) || {};
   if (typeof d.CHUNK_REQUEST === 'number') {
@@ -315,9 +469,18 @@ Pebble.addEventListener('appmessage', function (e) {
       pumpStream();
     }
   } else if (typeof d.QUESTION === 'string' && d.QUESTION.length) {
-    askAI(d.QUESTION);
+    streamState = null;
+    askAI(d.QUESTION, ++currentRequest);
   } else if (typeof d.TRANSCRIPT === 'string' && d.TRANSCRIPT.length) {
-    speak(d.TRANSCRIPT);
+    speak(d.TRANSCRIPT, ++currentRequest, false);
+  } else if (typeof d.PHRASE === 'string' && d.PHRASE.length) {
+    speak(d.PHRASE, ++currentRequest, true);
+  } else if (typeof d.CLAUDE_MESSAGE === 'string' && d.CLAUDE_MESSAGE.length) {
+    streamState = null;
+    sendToClaude(d.CLAUDE_MESSAGE, ++currentRequest);
+  } else if (typeof d.WARM_UP === 'number') {
+    warmUp(TTS_BASE);
+    if (d.WARM_UP & WARM_UP_AI) { warmUp(GEMINI_BASE); }
   }
 });
 

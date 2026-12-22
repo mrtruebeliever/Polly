@@ -42,11 +42,35 @@
   {
     "type": "section",
     "items": [
+      { "type": "heading", "defaultValue": "Dicteren" },
+      {
+        "type": "toggle",
+        "messageKey": "SKIP_CONFIRM",
+        "label": "Tekst niet eerst controleren",
+        "description": "Polly gaat meteen aan de slag met wat ze verstond, zonder dat je op de knop drukt. Dat is sneller, maar een verkeerd verstane zin wordt dan ook uitgesproken. Een bericht aan Claude controleer je altijd eerst.",
+        "defaultValue": false
+      }
+    ]
+  },
+  {
+    "type": "section",
+    "items": [
       { "type": "heading", "defaultValue": "Papegaai" },
+      {
+        "type": "select",
+        "messageKey": "BIRD",
+        "label": "Uiterlijk",
+        "defaultValue": "0",
+        "options": [
+          { "label": "Klassiek", "value": "0" },
+          { "label": "Anime rood", "value": "1" },
+          { "label": "Anime blauw", "value": "2" }
+        ]
+      },
       {
         "type": "toggle",
         "messageKey": "IDLE_ANIM_ENABLED",
-        "label": "Kleine animaties (knipperen, kop schuin)",
+        "label": "Kleine animaties (knipperen, kop schuin, fladderen)",
         "defaultValue": true
       },
       {
@@ -84,6 +108,16 @@
         "label": "Gemini API-sleutel",
         "defaultValue": "",
         "attributes": { "type": "password", "placeholder": "AIza..." }
+      }
+    ]
+  },
+  {
+    "type": "section",
+    "items": [
+      { "type": "heading", "defaultValue": "Stuur naar Claude" },
+      {
+        "type": "text",
+        "defaultValue": "Houd op het horloge de bovenknop ingedrukt en spreek een bericht in: Polly stuurt het naar een van je Claude-chats en zegt het als het verstuurd is. Het antwoord lees je in Claude zelf. Hiervoor heb je de Claude-plugin nodig, uit de store in de Pebble-app. Meld je in de instellingen van die plugin aan; daar kies je ook naar welke chat het gaat."
       }
     ]
   },

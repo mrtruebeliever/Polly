@@ -1,7 +1,7 @@
 {
   "name": "Polly",
   "author": "mrtruebeliever",
-  "version": "1.5.2",
+  "version": "1.6.0",
   "license": "MIT",
   "keywords": ["pebble-app"],
   "private": true,
@@ -13,6 +13,12 @@
     "uuid": "92d08e34-2e58-4ef8-aea6-b6c678095ff9",
     "sdkVersion": "3",
     "enableMultiJS": true,
+    "manifestVersion": 2,
+    "usesPermissions": [
+      {"name": "Internet", "parameters": {"domains": ["texttospeech.googleapis.com"]}, "reason": "To turn text into speech with Google Text-to-Speech", "required": true},
+      {"name": "Internet", "parameters": {"domains": ["generativelanguage.googleapis.com"]}, "reason": "To answer your questions with Google Gemini", "required": false},
+      {"name": "InvokeAction", "plugin": "0d33014e-5d56-42ea-9665-3ebf182b4cfb", "reason": "To send the messages you dictate to Claude", "required": false}
+    ],
     "capabilities": [
       "configurable"
     ],
@@ -43,7 +49,13 @@
       "PRESET_2",
       "PRESET_3",
       "PRESET_4",
-      "CHUNK_REQUEST"
+      "CHUNK_REQUEST",
+      "PHRASE",
+      "WARM_UP",
+      "SKIP_CONFIRM",
+      "BIRD",
+      "CLAUDE_MESSAGE",
+      "CLAUDE_RESULT"
     ],
     "resources": {
       "media": [
@@ -57,9 +69,31 @@
         { "type": "png", "name": "IMG_PARROT_SPEAK_1","file": "images/parrot_speak_1.png" },
         { "type": "png", "name": "IMG_PARROT_SPEAK_2","file": "images/parrot_speak_2.png" },
         { "type": "png", "name": "IMG_PARROT_FLAP",   "file": "images/parrot_flap.png" },
+        { "type": "png", "name": "IMG_PARROT_HAPPY",  "file": "images/parrot_happy.png" },
+        { "type": "png", "name": "IMG_PARROT_THINK",  "file": "images/parrot_think.png" },
+        { "type": "png", "name": "IMG_PARROT_SAD",    "file": "images/parrot_sad.png" },
+        { "type": "png", "name": "IMG_ANIME_RED_IDLE", "file": "images/anime_red_idle.png" },
+        { "type": "png", "name": "IMG_ANIME_RED_BLINK", "file": "images/anime_red_blink.png" },
+        { "type": "png", "name": "IMG_ANIME_RED_TILT", "file": "images/anime_red_tilt.png" },
+        { "type": "png", "name": "IMG_ANIME_RED_SPEAK_1", "file": "images/anime_red_speak_1.png" },
+        { "type": "png", "name": "IMG_ANIME_RED_SPEAK_2", "file": "images/anime_red_speak_2.png" },
+        { "type": "png", "name": "IMG_ANIME_RED_FLAP", "file": "images/anime_red_flap.png" },
+        { "type": "png", "name": "IMG_ANIME_RED_HAPPY", "file": "images/anime_red_happy.png" },
+        { "type": "png", "name": "IMG_ANIME_RED_THINK", "file": "images/anime_red_think.png" },
+        { "type": "png", "name": "IMG_ANIME_RED_SAD", "file": "images/anime_red_sad.png" },
+        { "type": "png", "name": "IMG_ANIME_BLUE_IDLE", "file": "images/anime_blue_idle.png" },
+        { "type": "png", "name": "IMG_ANIME_BLUE_BLINK", "file": "images/anime_blue_blink.png" },
+        { "type": "png", "name": "IMG_ANIME_BLUE_TILT", "file": "images/anime_blue_tilt.png" },
+        { "type": "png", "name": "IMG_ANIME_BLUE_SPEAK_1", "file": "images/anime_blue_speak_1.png" },
+        { "type": "png", "name": "IMG_ANIME_BLUE_SPEAK_2", "file": "images/anime_blue_speak_2.png" },
+        { "type": "png", "name": "IMG_ANIME_BLUE_FLAP", "file": "images/anime_blue_flap.png" },
+        { "type": "png", "name": "IMG_ANIME_BLUE_HAPPY", "file": "images/anime_blue_happy.png" },
+        { "type": "png", "name": "IMG_ANIME_BLUE_THINK", "file": "images/anime_blue_think.png" },
+        { "type": "png", "name": "IMG_ANIME_BLUE_SAD", "file": "images/anime_blue_sad.png" },
         { "type": "png", "name": "IMG_ICON_ASK",      "file": "images/action_ask.png" },
         { "type": "png", "name": "IMG_ICON_TALK",     "file": "images/action_talk.png" },
-        { "type": "png", "name": "IMG_ICON_PHRASES",  "file": "images/action_phrases.png" }
+        { "type": "png", "name": "IMG_ICON_PHRASES",  "file": "images/action_phrases.png" },
+        { "type": "png", "name": "IMG_ICON_STOP",     "file": "images/action_stop.png" }
       ]
     }
   }
