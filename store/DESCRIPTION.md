@@ -29,10 +29,14 @@ Your keys stay on your phone and are only used to call Google. What Polly says a
 you ask goes to Google; messages for Claude go to the Claude plugin.
 
 **Category:** Tools / Fun
-**Version:** 1.6.0
+**Version:** 1.6.1
 **Source code:** https://github.com/mrtruebeliever/Polly
 
 ---
+
+## Release notes: 1.6.1
+
+- A new icon in the app menu that also looks right in the Dark Mode of the watch.
 
 ## Release notes: 1.6.0
 

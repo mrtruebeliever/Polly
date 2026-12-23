@@ -6,6 +6,10 @@ white) on white, so the icon is crisp pixel art in Pebble palette colours
 chosen for their grey level, with every part outlined in black; pale colours
 without an outline would vanish.
 
+In Dark Mode the launcher shows the negative of it (black and white swap, the
+two greys swap). So open_up() keeps the black lines, leaves the light parts
+transparent and gives the crest, the back of the head and the wing one tone.
+
 Output:
   resources/images/menu_icon.png   25x25 on transparent
 
@@ -102,9 +106,20 @@ def art():
     return g
 
 
+def open_up(g):
+    head = disc(13, 8, 6.2)
+    out = new()
+    for y in range(N):
+        for x in range(N):
+            c = g[y][x]
+            cap = c == "R" and y < 14 and ((x, y) not in head or (x - 11.2) ** 2 + (y - 9.6) ** 2 > 27)
+            out[y][x] = "K" if c == "K" else "." if c in ".WR" and not cap else "D"
+    return out
+
+
 def main():
     os.makedirs("resources/images", exist_ok=True)
-    to_img(art()).save("resources/images/menu_icon.png")
+    to_img(open_up(art())).save("resources/images/menu_icon.png")
     print("wrote resources/images/menu_icon.png (25x25)")
 
 
